@@ -45,6 +45,11 @@ def env(name: str) -> str:
     return value
 
 
+def from_serial(value: float) -> str:
+    """スプレッドシートの日付の中身（1899/12/30 からの日数）を 2026/12/20 の形にする。"""
+    return (date(1899, 12, 30) + timedelta(days=int(value))).strftime("%Y/%m/%d")
+
+
 # ---- 一覧の置き場所 -------------------------------------------------------
 # 別の置き場所（カレンダーなど）にするときは、tasks() と mark() を持つクラスを足す。
 
@@ -67,8 +72,14 @@ class SheetSource:
 
     def tasks(self) -> list[Task]:
         found = []
+        # 日付のセルは表示形式（12/11 など）に左右されないように、中の値でも読む
+        raw = self.sheet.get_values("A:A", value_render_option="UNFORMATTED_VALUE",
+                                    date_time_render_option="SERIAL_NUMBER")
         for number, row in enumerate(self.sheet.get_all_values()[1:], start=2):
             due, title, offsets, sent = (row + [""] * 4)[:4]
+            value = raw[number - 1][0] if len(raw) >= number and raw[number - 1] else None
+            if isinstance(value, (int, float)):
+                due = from_serial(value)
             if due.strip() or title.strip():
                 found.append(Task(number, due.strip(), title.strip(), offsets.strip(), sent.strip()))
         return found
