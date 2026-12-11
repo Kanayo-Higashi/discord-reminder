@@ -1,6 +1,8 @@
 """
 Bot へのメンションを見つけて、スプレッドシートの内容をもとに AI で返事をする。
 OPENAI_API_KEY があれば OpenAI、なければ Gemini を使う。
+OpenAI のときは、先に Decisions API で質問に関係するカテゴリを選び、
+「よくある質問」のうち、そのカテゴリの項目だけを渡す（USE_DECISIONS=off で止められる）。
 
 AI に渡すのは質問と資料だけで、させるのは返事の文を作ることだけ（道具は渡さない）。
 
@@ -13,6 +15,7 @@ GitHub Actions で数分おきに実行する。公開リポジトリではロ�
     SPREADSHEET_ID           資料と返信記録を置くスプレッドシートのID
     OPENAI_API_KEY           OpenAI の APIキー
     OPENAI_MODEL             使うモデル（省略可）
+    USE_DECISIONS            off にすると、カテゴリで絞らずに全部渡す（省略可）
     GEMINI_API_KEY           Gemini の APIキー（OpenAI を使わない場合）
     GEMINI_MODEL             使うモデル（省略可）
     GOOGLE_CREDENTIALS       サービスアカウントの鍵(JSON)の中身  ← GitHub Actions
@@ -35,7 +38,19 @@ DISCORD_EPOCH_MS = 1420070400000
 LOG_SHEET = "返信記録"
 TASK_SHEET = "締め切り"
 FAQ_SHEET = "よくある質問"
-FAQ_HEADERS = ["質問", "答え"]
+FAQ_HEADERS = ["質問", "答え", "カテゴリ"]
+COMMON_CATEGORY = "共通"  # この項目と、カテゴリが空の項目は、いつも渡す
+CATEGORY_HINTS = {
+    "出欠・宿泊": "イベントの出欠の登録や変更、期限切れ、宿泊、前泊",
+    "出席条件・出席確認": "出席扱いになる条件、アーカイブ視聴、サブイベント、出席の記録やQRコード",
+    "交通費": "交通費が支給される対象、経路、金額、上限、まとめ買い",
+    "領収書": "領収書が必要かどうか、追加で出す資料、提出期限",
+    "奨学金・書類": "奨学金の振込時期、受給証明書、生活状況報告書",
+    "問い合わせ・Discord": "どこに問い合わせるか、Discordの使い方や通知",
+}
+DECISIONS_API = "https://api.openai.com/v1/decisions"
+DECISIONS_MODEL = "gpt-6-luna"
+RELATED_THRESHOLD = 0.3   # 低めにして、必要な情報を落とさないようにする
 GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_MODEL = "gemini-3.8-flash"
 FALLBACK_MODEL = "gemini-3.5-flash-lite"  # 混んでいるときに使う予備（無料枠あり）
@@ -43,7 +58,7 @@ OPENAI_API = "https://api.openai.com/v1/responses"
 OPENAI_DEFAULT_MODEL = "gpt-6-luna"
 MAX_QUESTION_LENGTH = 1000
 MAX_MATERIAL_LENGTH = 20000
-HEADERS = ["返信した日時", "メッセージID", "チャンネルID"]
+HEADERS = ["返信した日時", "メッセージID", "チャンネルID", "渡したカテゴリ"]
 DAILY_LIMIT = 20          # 1日の返事の上限
 MAX_REPLY_LENGTH = 500    # 返事の長さの上限
 LOOKBACK_HOURS = 24       # これより古いメンションには返事をしない
@@ -96,6 +111,10 @@ class Book:
             client = gspread.service_account(filename=env("GOOGLE_CREDENTIALS_FILE"))
         self.book = client.open_by_key(env("SPREADSHEET_ID"))
         self.sheet = self._tab(LOG_SHEET, HEADERS)
+        if self.sheet.col_count < len(HEADERS):  # 列を足した版に入れ替えたとき
+            self.sheet.resize(cols=len(HEADERS))
+        if self.sheet.row_values(1) != HEADERS:
+            self.sheet.update([HEADERS], "A1", value_input_option="RAW")
 
     def _tab(self, title: str, headers: list[str]):
         import gspread
@@ -109,8 +128,10 @@ class Book:
             sheet.freeze(rows=1)
         return sheet
 
-    def materials(self) -> str:
-        """AI に渡す資料。「締め切り」と「よくある質問」だけを読む。"""
+    def _load(self):
+        """資料を1回だけ読む（質問のたびに読むと、読み取りの回数制限にかかる）。"""
+        if getattr(self, "_loaded", None):
+            return self._loaded
         tasks = self._tab(TASK_SHEET, ["期限日", "内容"])
         shown = tasks.get_all_values()
         raw = tasks.get_values("A:A", value_render_option="UNFORMATTED_VALUE",
@@ -122,19 +143,33 @@ class Book:
                 due = (datetime(1899, 12, 30) + timedelta(days=int(raw[i][0]))).strftime("%Y/%m/%d")
             if due and title:
                 lines.append(f"- {due}: {title}")
-        lines.append("## よくある質問")
+        faqs = []
         for row in self._tab(FAQ_SHEET, FAQ_HEADERS).get_all_values()[1:]:
-            question, answer = (row + ["", ""])[:2]
+            question, answer, category = (row + ["", "", ""])[:3]
             if question and answer:
+                faqs.append((question, answer, category.strip()))
+        self._loaded = lines, faqs
+        return self._loaded
+
+    def categories(self) -> list[str]:
+        found = dict.fromkeys(c for _, _, c in self._load()[1] if c and c != COMMON_CATEGORY)
+        return list(found)
+
+    def materials(self, chosen: list[str] | None = None) -> str:
+        """AI に渡す資料。chosen があれば、よくある質問はそのカテゴリと「共通」だけにする。"""
+        task_lines, faqs = self._load()
+        lines = [*task_lines, "## よくある質問"]
+        for question, answer, category in faqs:
+            if chosen is None or category in ("", COMMON_CATEGORY) or category in chosen:
                 lines.append(f"- Q: {question}\n  A: {answer}")
         return "\n".join(lines)[:MAX_MATERIAL_LENGTH]
 
     def rows(self) -> list[list[str]]:
         return self.sheet.get_all_values()[1:]
 
-    def add(self, now: datetime, message_id: str, channel_id: str):
+    def add(self, now: datetime, message_id: str, channel_id: str, used: str = ""):
         # RAW にしないと、長いIDが数字に丸められる
-        self.sheet.append_row([now.strftime("%Y/%m/%d %H:%M:%S"), message_id, channel_id],
+        self.sheet.append_row([now.strftime("%Y/%m/%d %H:%M:%S"), message_id, channel_id, used],
                               value_input_option="RAW")
 
 
@@ -242,6 +277,43 @@ def question_of(message: dict) -> str:
     return text[:MAX_QUESTION_LENGTH] or "次の締め切りは？"
 
 
+def choose_categories(key: str, question: str, categories: list[str]) -> list[str] | None:
+    """Decisions API にカテゴリごとの関係の有無を聞く。絞れないときは None（全部渡す）。"""
+    if not categories:
+        return None
+    body = {
+        "model": DECISIONS_MODEL,
+        "input": question,
+        "questions": [{
+            "type": "predicate",
+            "name": f"c{i}",
+            "instructions": "これは奨学生からの質問です。答えるために、次の分野の情報が必要ですか？ "
+                            f"分野: {category}（{CATEGORY_HINTS.get(category, category)}）",
+        } for i, category in enumerate(categories)],
+    }
+    try:
+        res = requests.post(DECISIONS_API, headers={"Authorization": f"Bearer {key}"}, json=body, timeout=20)
+        if res.status_code != 200:
+            raise ApiError(f"Decisions API エラー {res.status_code}")
+        scores = {a["name"]: a.get("probability") for a in res.json()["answers"]}
+        probabilities = [scores.get(f"c{i}") for i in range(len(categories))]
+        if any(p is None for p in probabilities):
+            return None  # 判定を断られた分野があれば、絞らない
+    except Exception as error:  # 絞り込みに失敗しても、返事は作る
+        reason = str(error) if isinstance(error, ApiError) else type(error).__name__
+        print(f"絞り込みに失敗したので、全部渡します（{reason}）")
+        return None
+    return [c for c, p in zip(categories, probabilities) if p >= RELATED_THRESHOLD] or None
+
+
+def choose_filter():
+    """質問から渡すカテゴリを選ぶ関数を返す。使わないときは None。"""
+    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not key or os.environ.get("USE_DECISIONS", "").strip().lower() == "off":
+        return None
+    return lambda question, categories: choose_categories(key, question, categories)
+
+
 def choose_ai():
     """使う AI を選んで、(質問, 資料, 現在時刻) から返事を作る関数を返す。"""
     if os.environ.get("OPENAI_API_KEY", "").strip():
@@ -253,7 +325,7 @@ def choose_ai():
     return lambda question, materials, now: ask(key, model, question, materials, now)
 
 
-def run(discord, open_book, channel_ids: list[str], now: datetime, answer) -> tuple[int, int]:
+def run(discord, open_book, channel_ids: list[str], now: datetime, answer, select=None) -> tuple[int, int]:
     bot_id = discord.request("GET", "/users/@me")["id"]
     pending = []
     failed = 0
@@ -272,7 +344,6 @@ def run(discord, open_book, channel_ids: list[str], now: datetime, answer) -> tu
     today = now.astimezone(JST).strftime("%Y/%m/%d")
     count = sum(1 for row in rows if row and row[0].startswith(today))
 
-    materials = book.materials()
     sent = 0
     for channel_id, message in pending:
         if message["id"] in done:
@@ -281,13 +352,17 @@ def run(discord, open_book, channel_ids: list[str], now: datetime, answer) -> tu
             print("1日の上限に達したので、返事をしません")
             break
         try:
+            question = question_of(message)
+            chosen = select(question, book.categories()) if select else None
+            materials = book.materials(chosen) if select else book.materials()
             discord.request("POST", f"/channels/{channel_id}/messages", json={
-                "content": answer(question_of(message), materials, now)[:MAX_REPLY_LENGTH],
+                "content": answer(question, materials, now)[:MAX_REPLY_LENGTH],
                 "message_reference": {"message_id": message["id"]},
                 # @everyone などは飛ばさず、呼んだ本人にだけ通知する
                 "allowed_mentions": {"parse": [], "replied_user": True},
             })
-            book.add(now.astimezone(JST), message["id"], channel_id)
+            used = "、".join(chosen) if chosen else "全部"
+            book.add(now.astimezone(JST), message["id"], channel_id, used)
             sent += 1
             count += 1
         except Exception as error:
@@ -305,7 +380,7 @@ def main():
     if not channel_ids:
         sys.exit("MENTION_CHANNEL_IDS はチャンネルID（数字）で指定してください。")
     try:
-        sent, failed = run(discord, Book, channel_ids, datetime.now(timezone.utc), answer)
+        sent, failed = run(discord, Book, channel_ids, datetime.now(timezone.utc), answer, choose_filter())
     except Exception as error:  # 中身は公開ログに出さない
         sys.exit(f"失敗しました（{type(error).__name__}）")
     print(f"返事: {sent}件 / 失敗: {failed}件")
