@@ -40,7 +40,10 @@ JST = timezone(timedelta(hours=9))
 DISCORD_EPOCH_MS = 1420070400000
 LOOKBACK_DAYS = 7
 LOG_SHEET = "変更記録🐢"
+LOG_PREFIX = "変更記録"  # この名前で始まるタブは、過去の記録としてまとめて読む
 LOG_HEADERS = ["処理日時", "メッセージID", "投稿者", "イベント", "名前", "結果", "変更前", "変更後", "確認メッセージID", "投稿者ID"]
+HISTORY_SHEET = "更新履歴"   # 人が読む履歴。追記だけして、書き換えない
+HISTORY_HEADERS = ["日時", "イベント", "名前", "項目", "変更前", "変更後", "結果", "投稿者", "投稿者ID"]
 NAME = "名前"
 UPDATED = "更新日時"
 CHOICES = {"出欠": ["出席", "欠席"], "宿泊": ["あり", "なし"], "懇親会": ["出席", "欠席"]}
@@ -49,6 +52,7 @@ KEYS = ["イベント", NAME, *CHOICES, *FREE]
 PRIVATE = set(FREE)  # 返信では中身を繰り返さない
 MAX_VALUE_LENGTH = 200
 PENDING = "確認待ち"
+CONTACT = "イベント運営の奨学生に確認してください。なお運営者は、#春などのスレッドから確認可能です"
 YES, NO = "%E2%9C%85", "%E2%9D%8C"  # ✅ ❌
 
 
@@ -125,7 +129,7 @@ def match_name(typed: str, names: list[str]) -> tuple[str, bool]:
     key = normalize(re.sub(r"(さん|様)$", "", typed.strip()))
     exact = [n for n in names if normalize(n) == key]
     if len(exact) > 1:
-        raise Rejected("同じ名前が複数あります。イベント運営の奨学生に確認してください。なお運営者は、#春などのスレッドから確認可能です。")
+        raise Rejected(f"同じ名前が複数あります。{CONTACT}")
     if exact:
         return exact[0], False
     near = [n for n in names
@@ -159,26 +163,36 @@ class Roster:
         else:
             client = gspread.service_account(filename=env("GOOGLE_CREDENTIALS_FILE"))
         self.book = client.open_by_key(env("ROSTER_SPREADSHEET_ID"))
-        try:
-            self.log = self.book.worksheet(LOG_SHEET)
-        except gspread.WorksheetNotFound:
-            self.log = self.book.add_worksheet(title=LOG_SHEET, rows=1000, cols=len(LOG_HEADERS))
-        # 列を増やした版に入れ替えたときも、見出しをそろえる
-        if self.log.col_count < len(LOG_HEADERS):
-            self.log.resize(cols=len(LOG_HEADERS))
-        if self.log.row_values(1) != LOG_HEADERS:
-            self.log.update([LOG_HEADERS], "A1", value_input_option="RAW")
-            self.log.freeze(rows=1)
+        self.log, _ = self._tab(LOG_SHEET, LOG_HEADERS)
+        self.history, created = self._tab(HISTORY_SHEET, HISTORY_HEADERS)
+        self._places = []
+        if created:  # これまでの記録も、履歴に書き写しておく
+            self.add_history([line for row in self.logs() for line in history_rows(row)])
 
-    def add_log(self, row: list[str]):
-        self.log.append_row(row, value_input_option="RAW")
+    def _tab(self, title: str, headers: list[str]):
+        """タブを開く（なければ作る）。(タブ, 作ったかどうか) を返す。"""
+        import gspread
+
+        created = False
+        try:
+            sheet = self.book.worksheet(title)
+        except gspread.WorksheetNotFound:
+            sheet = self.book.add_worksheet(title=title, rows=1000, cols=len(headers))
+            created = True
+        # 列を増やした版に入れ替えたときも、見出しをそろえる
+        if sheet.col_count < len(headers):
+            sheet.resize(cols=len(headers))
+        if sheet.row_values(1) != headers:
+            sheet.update([headers], "A1", value_input_option="RAW")
+            sheet.freeze(rows=1)
+        return sheet, created
 
     def events(self) -> list[str]:
-        return [s.title for s in self.book.worksheets() if s.title != LOG_SHEET]
+        return [s.title for s in self.book.worksheets() if not is_record_tab(s.title)]
 
     def event(self, title: str):
         """イベント名と同じタブを返す。なければ None。"""
-        if title == LOG_SHEET:
+        if is_record_tab(title):
             return None
         return next((s for s in self.book.worksheets() if s.title == title), None)
 
@@ -186,15 +200,49 @@ class Roster:
         values = self.event(title).get_all_values()
         header = [h.strip() for h in values[0]] if values else []
         if NAME not in header:
-            raise Rejected("名簿の形が想定と違います。イベント運営の奨学生に確認してください。なお運営者は、#春などのスレッドから確認可能です。")
+            raise Rejected(f"名簿の形が想定と違います。{CONTACT}")
         column = header.index(NAME)
         return [row[column] for row in values[1:] if len(row) > column and row[column].strip()]
 
     def logs(self) -> list[list[str]]:
-        return [(row + [""] * len(LOG_HEADERS))[:len(LOG_HEADERS)] for row in self.log.get_all_values()[1:]]
+        # 「変更記録」の名前を足して残した控え（例: 変更記録🐢）も読み、二重に処理しない
+        rows, self._places = [], []
+        for sheet in self.book.worksheets():
+            if sheet.title.startswith(LOG_PREFIX):
+                for number, row in enumerate(sheet.get_all_values()[1:], start=2):
+                    rows.append((row + [""] * len(LOG_HEADERS))[:len(LOG_HEADERS)])
+                    self._places.append((sheet, number))
+        return rows
+
+    def add_log(self, row: list[str]):
+        self.log.append_row(row, value_input_option="RAW")
 
     def set_log(self, index: int, row: list[str]):
-        self.log.update([row], f"A{index + 2}", value_input_option="RAW")
+        sheet, number = self._places[index]
+        sheet.update([row], f"A{number}", value_input_option="RAW")
+
+    def add_history(self, rows: list[list[str]]):
+        if rows:
+            self.history.append_rows(rows, value_input_option="RAW")
+
+
+def is_record_tab(title: str) -> bool:
+    return title.startswith(LOG_PREFIX) or title == HISTORY_SHEET
+
+
+def history_rows(log: list[str]) -> list[list[str]]:
+    """記録の1行を、人が読む形にする。反映した項目は1項目1行。"""
+    when, _, author, event, name, result, before, after = log[:8]
+    author_id = log[9] if len(log) > 9 else ""
+
+    def line(key="", old="", new=""):
+        return [when, event, name, key, old, new, result, author, author_id]
+
+    if result == "反映":
+        old, new = json.loads(before or "{}"), json.loads(after or "{}")
+        if new:
+            return [line(key, old.get(key, ""), new[key]) for key in new]
+    return [line()]
 
 
 def update_roster(roster, fields: dict, now: datetime) -> tuple[dict, dict]:
@@ -207,13 +255,13 @@ def update_roster(roster, fields: dict, now: datetime) -> tuple[dict, dict]:
     values = sheet.get_all_values()
     header = [h.strip() for h in values[0]] if values else []
     if NAME not in header:
-        raise Rejected("名簿の形が想定と違います。イベント運営の奨学生に確認してください。なお運営者は、#春などのスレッドから確認可能です。")
+        raise Rejected(f"名簿の形が想定と違います。{CONTACT}")
     column = header.index(NAME)
     rows = [i for i, row in enumerate(values[1:], start=2)
             if len(row) > column and normalize(row[column]) == normalize(fields[NAME])]
     if len(rows) != 1:
         raise Rejected("名簿にその名前がありません" if not rows
-                       else "同じ名前が複数あります。イベント運営の奨学生に確認してください。なお運営者は、#春などのスレッドから確認可能です。")
+                       else f"同じ名前が複数あります。{CONTACT}")
     number = rows[0]
     current = values[number - 1] + [""] * len(header)
 
@@ -222,7 +270,7 @@ def update_roster(roster, fields: dict, now: datetime) -> tuple[dict, dict]:
         if key not in fields:
             continue
         if key not in header:
-            raise Rejected(f"名簿に「{key}」の列がありません。イベント運営の奨学生に確認してください。なお運営者は、#春などのスレッドから確認可能です。")
+            raise Rejected(f"名簿に「{key}」の列がありません。{CONTACT}")
         index = header.index(key)
         if current[index] != fields[key]:
             before[key], after[key] = current[index], fields[key]
@@ -340,6 +388,7 @@ def settle_pending(discord, roster, channel_id: str, messages: list, now: dateti
         row[0] = now.astimezone(JST).strftime("%Y/%m/%d %H:%M:%S")
         row[6], row[7] = json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False)
         roster.set_log(index, row)
+        roster.add_history(history_rows(row))
         send_reply(discord, channel_id, message_id, text)
         if row[5] == "反映":
             applied += 1
@@ -383,12 +432,14 @@ def run(discord, roster, channel_id: str, now: datetime) -> tuple[int, int, int,
         try:
             if result == PENDING:
                 question_id = send_reply(discord, channel_id, message["id"], reply)["id"]
-            roster.add_log([
+            row = [
                 now.astimezone(JST).strftime("%Y/%m/%d %H:%M:%S"), message["id"], display_name(author),
                 (fields or {}).get("イベント", ""), (fields or {}).get(NAME, ""), result,
                 json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False), question_id,
                 author["id"],
-            ])
+            ]
+            roster.add_log(row)
+            roster.add_history(history_rows(row))
             if result != PENDING:
                 send_reply(discord, channel_id, message["id"], reply)
         except Exception as error:
