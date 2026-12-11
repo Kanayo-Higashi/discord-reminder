@@ -1,0 +1,31 @@
+name: attendance
+
+on:
+  # テスト中は手動だけ。1日1回の自動にするときは、次の2行の # を消す（日本時間 9:23 ごろ）
+  # schedule:
+  #   - cron: "23 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: attendance
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "requests>=2,<3" "gspread>=6,<7"
+      - run: python attendance.py
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          ATTENDANCE_CHANNEL_ID: "1580824672721834085"
+          ROSTER_SPREADSHEET_ID: ${{ secrets.ROSTER_SPREADSHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
