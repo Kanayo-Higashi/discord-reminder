@@ -35,6 +35,7 @@ FAQ_SHEET = "よくある質問"
 FAQ_HEADERS = ["質問", "答え"]
 GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_MODEL = "gemini-3.8-flash"
+FALLBACK_MODEL = "gemini-3.5-flash-lite"  # 混んでいるときに使う予備（無料枠あり）
 MAX_QUESTION_LENGTH = 1000
 MAX_MATERIAL_LENGTH = 20000
 HEADERS = ["返信した日時", "メッセージID", "チャンネルID"]
@@ -167,21 +168,37 @@ def find_mentions(discord, channel_id: str, bot_id: str, now: datetime) -> list[
     return sorted(found, key=lambda m: int(m["id"]))
 
 
+def call_gemini(key: str, models: list[str], body: dict):
+    """混雑(500/503)なら少し待ってもう一度。それでもだめなら予備のモデルを使う。"""
+    status = 0
+    for model in dict.fromkeys(models):
+        for attempt in range(2):
+            res = requests.post(
+                f"{GEMINI_API}/{model}:generateContent",
+                headers={"x-goog-api-key": key},  # キーはURLに入れない
+                json=body,
+                timeout=40,
+            )
+            if res.status_code == 200:
+                return res
+            status = res.status_code
+            if status not in (500, 503) or attempt:
+                break
+            time.sleep(10)
+        if status not in (429, 500, 503):
+            break  # キーの間違いなどは、モデルを変えても直らない
+    raise ApiError(f"Gemini API エラー {status}")
+
+
 def ask_gemini(key: str, model: str, question: str, materials: str, now: datetime) -> str:
     today = now.astimezone(JST).strftime("%Y/%m/%d")
-    res = requests.post(
-        f"{GEMINI_API}/{model}:generateContent",
-        headers={"x-goog-api-key": key},  # キーはURLに入れない
-        json={
-            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [{"role": "user", "parts": [{"text":
-                f"今日の日付: {today}\n\n# 資料\n{materials}\n\n# 質問\n{question}"}]}],
-            "generationConfig": {"maxOutputTokens": 2000},
-        },
-        timeout=60,
-    )
-    if res.status_code != 200:
-        raise ApiError(f"Gemini API エラー {res.status_code}")
+    body = {
+        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text":
+            f"今日の日付: {today}\n\n# 資料\n{materials}\n\n# 質問\n{question}"}]}],
+        "generationConfig": {"maxOutputTokens": 2000},
+    }
+    res = call_gemini(key, [model, FALLBACK_MODEL], body)
     candidates = res.json().get("candidates") or [{}]
     parts = (candidates[0].get("content") or {}).get("parts") or []
     text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
