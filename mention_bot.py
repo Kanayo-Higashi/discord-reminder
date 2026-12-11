@@ -1,7 +1,8 @@
 """
-Bot へのメンションを見つけて、スプレッドシートの内容をもとに Gemini で返事をする。
+Bot へのメンションを見つけて、スプレッドシートの内容をもとに AI で返事をする。
+OPENAI_API_KEY があれば OpenAI、なければ Gemini を使う。
 
-Gemini に渡すのは質問と資料だけで、させるのは返事の文を作ることだけ（道具は渡さない）。
+AI に渡すのは質問と資料だけで、させるのは返事の文を作ることだけ（道具は渡さない）。
 
 GitHub Actions で数分おきに実行する。公開リポジトリではログも公開されるので、
 ログには件数だけを出す。
@@ -10,7 +11,9 @@ GitHub Actions で数分おきに実行する。公開リポジトリではロ�
     DISCORD_TOKEN            Discord Bot のトークン
     MENTION_CHANNEL_IDS      返事をしてよいチャンネルのID（複数ならカンマ区切り）
     SPREADSHEET_ID           資料と返信記録を置くスプレッドシートのID
-    GEMINI_API_KEY           Gemini の APIキー
+    OPENAI_API_KEY           OpenAI の APIキー
+    OPENAI_MODEL             使うモデル（省略可）
+    GEMINI_API_KEY           Gemini の APIキー（OpenAI を使わない場合）
     GEMINI_MODEL             使うモデル（省略可）
     GOOGLE_CREDENTIALS       サービスアカウントの鍵(JSON)の中身  ← GitHub Actions
     GOOGLE_CREDENTIALS_FILE  鍵ファイルのパス                    ← 自分のPC
@@ -36,6 +39,8 @@ FAQ_HEADERS = ["質問", "答え"]
 GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_MODEL = "gemini-3.8-flash"
 FALLBACK_MODEL = "gemini-3.5-flash-lite"  # 混んでいるときに使う予備（無料枠あり）
+OPENAI_API = "https://api.openai.com/v1/responses"
+OPENAI_DEFAULT_MODEL = "gpt-6-luna"
 MAX_QUESTION_LENGTH = 1000
 MAX_MATERIAL_LENGTH = 20000
 HEADERS = ["返信した日時", "メッセージID", "チャンネルID"]
@@ -105,7 +110,7 @@ class Book:
         return sheet
 
     def materials(self) -> str:
-        """Gemini に渡す資料。「締め切り」と「よくある質問」だけを読む。"""
+        """AI に渡す資料。「締め切り」と「よくある質問」だけを読む。"""
         tasks = self._tab(TASK_SHEET, ["期限日", "内容"])
         shown = tasks.get_all_values()
         raw = tasks.get_values("A:A", value_render_option="UNFORMATTED_VALUE",
@@ -190,12 +195,39 @@ def call_gemini(key: str, models: list[str], body: dict):
     raise ApiError(f"Gemini API エラー {status}")
 
 
-def ask_gemini(key: str, model: str, question: str, materials: str, now: datetime) -> str:
+def user_prompt(question: str, materials: str, now: datetime) -> str:
     today = now.astimezone(JST).strftime("%Y/%m/%d")
+    return f"今日の日付: {today}\n\n# 資料\n{materials}\n\n# 質問\n{question}"
+
+
+def ask_openai(key: str, model: str, question: str, materials: str, now: datetime) -> str:
+    body = {
+        "model": model,
+        "instructions": SYSTEM_PROMPT,
+        "input": user_prompt(question, materials, now),
+        "max_output_tokens": 2000,
+        "reasoning": {"effort": "low"},
+        "store": False,  # 質問と資料を OpenAI 側に保存させない
+    }
+    for attempt in range(2):
+        res = requests.post(OPENAI_API, headers={"Authorization": f"Bearer {key}"}, json=body, timeout=40)
+        if res.status_code == 200 or res.status_code not in (500, 503) or attempt:
+            break
+        time.sleep(10)
+    if res.status_code != 200:
+        raise ApiError(f"OpenAI API エラー {res.status_code}")
+    text = "".join(
+        part.get("text", "")
+        for item in res.json().get("output") or [] if item.get("type") == "message"
+        for part in item.get("content") or [] if part.get("type") == "output_text"
+    ).strip()
+    return text or EMPTY_REPLY
+
+
+def ask_gemini(key: str, model: str, question: str, materials: str, now: datetime) -> str:
     body = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-        "contents": [{"role": "user", "parts": [{"text":
-            f"今日の日付: {today}\n\n# 資料\n{materials}\n\n# 質問\n{question}"}]}],
+        "contents": [{"role": "user", "parts": [{"text": user_prompt(question, materials, now)}]}],
         "generationConfig": {"maxOutputTokens": 2000},
     }
     res = call_gemini(key, [model, FALLBACK_MODEL], body)
@@ -208,6 +240,17 @@ def ask_gemini(key: str, model: str, question: str, materials: str, now: datetim
 def question_of(message: dict) -> str:
     text = re.sub(r"<@[!&]?\d+>", "", message.get("content", "")).strip()
     return text[:MAX_QUESTION_LENGTH] or "次の締め切りは？"
+
+
+def choose_ai():
+    """使う AI を選んで、(質問, 資料, 現在時刻) から返事を作る関数を返す。"""
+    if os.environ.get("OPENAI_API_KEY", "").strip():
+        ask, key = ask_openai, env("OPENAI_API_KEY")
+        model = os.environ.get("OPENAI_MODEL", "").strip() or OPENAI_DEFAULT_MODEL
+    else:
+        ask, key = ask_gemini, env("GEMINI_API_KEY")
+        model = os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_MODEL
+    return lambda question, materials, now: ask(key, model, question, materials, now)
 
 
 def run(discord, open_book, channel_ids: list[str], now: datetime, answer) -> tuple[int, int]:
@@ -251,20 +294,18 @@ def run(discord, open_book, channel_ids: list[str], now: datetime, answer) -> tu
             failed += 1
             reason = str(error) if isinstance(error, ApiError) else type(error).__name__
             print(f"返事に失敗しました（{reason}）")
-            break  # 続けて失敗して無料枠を使い切らないように、残りは次の回に回す
+            break  # 続けて失敗して利用枠を使い切らないように、残りは次の回に回す
     return sent, failed
 
 
 def main():
     discord = Discord(env("DISCORD_TOKEN"))
-    key = env("GEMINI_API_KEY")
-    model = os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_MODEL
+    answer = choose_ai()
     channel_ids = [c.strip() for c in env("MENTION_CHANNEL_IDS").split(",") if c.strip().isdigit()]
     if not channel_ids:
         sys.exit("MENTION_CHANNEL_IDS はチャンネルID（数字）で指定してください。")
     try:
-        sent, failed = run(discord, Book, channel_ids, datetime.now(timezone.utc),
-                           lambda q, m, now: ask_gemini(key, model, q, m, now))
+        sent, failed = run(discord, Book, channel_ids, datetime.now(timezone.utc), answer)
     except Exception as error:  # 中身は公開ログに出さない
         sys.exit(f"失敗しました（{type(error).__name__}）")
     print(f"返事: {sent}件 / 失敗: {failed}件")
