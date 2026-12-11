@@ -300,7 +300,7 @@ def update_roster(roster, fields: dict, now: datetime) -> tuple[dict, dict]:
 def success_reply(fields: dict, before: dict, after: dict) -> str:
     if not after:
         return "名簿はすでにその内容になっています。"
-    lines = [f"名簿に反映しました（{fields['イベント']}）。"]
+    lines = [f"名簿に反映しました🐢（{fields['イベント']}）。"]
     for key, value in after.items():
         lines.append(f"・{key}: 更新しました" if key in PRIVATE
                      else f"・{key}: {before[key] or '(空)'} → {value}")
