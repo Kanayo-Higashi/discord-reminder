@@ -46,6 +46,7 @@ HISTORY_SHEET = "更新履歴"   # 人が読む履歴。追記だけして、書
 HISTORY_HEADERS = ["日時", "イベント", "名前", "項目", "変更前", "変更後", "結果", "投稿者", "投稿者ID"]
 NAME = "名前"
 UPDATED = "更新日時"
+CHANGES = "変更履歴"  # 名簿の右端の列。変更前の内容を、新しい順に残す
 CHOICES = {"出欠": ["出席", "欠席"], "宿泊": ["あり", "なし"], "懇親会": ["出席", "欠席"]}
 FREE = ["アレルギー", "備考"]
 KEYS = ["イベント", NAME, *CHOICES, *FREE]
@@ -279,6 +280,18 @@ def update_roster(roster, fields: dict, now: datetime) -> tuple[dict, dict]:
         if UPDATED in header:
             cells.append({"range": gspread.utils.rowcol_to_a1(number, header.index(UPDATED) + 1),
                           "values": [[now.strftime("%Y/%m/%d %H:%M")]]})
+        if CHANGES in header:
+            index = header.index(CHANGES)
+        else:  # 列がなければ、右端に作る
+            index = len(header)
+            if sheet.col_count <= index:
+                sheet.resize(cols=index + 1)
+            cells.append({"range": gspread.utils.rowcol_to_a1(1, index + 1), "values": [[CHANGES]]})
+        old = current[index] if index < len(current) else ""
+        line = f"{now.strftime('%m/%d %H:%M')} " + "、".join(
+            f"{key}: {before[key] or '(空)'}→{after[key] or '(空)'}" for key in after)
+        cells.append({"range": gspread.utils.rowcol_to_a1(number, index + 1),
+                      "values": [[f"{line}\n{old}".strip()]]})
         # RAW: 投稿に「=…」と書かれても、数式として実行しない
         sheet.batch_update(cells, value_input_option="RAW")
     return before, after
