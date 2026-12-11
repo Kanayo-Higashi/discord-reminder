@@ -1,0 +1,31 @@
+name: mention
+
+on:
+  schedule:
+    # 5分おき（混雑しやすい 0 分ちょうどは避ける）。遅れたり飛んだりすることがある
+    - cron: "2-57/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mention
+  cancel-in-progress: false
+
+jobs:
+  reply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "requests>=2,<3" "gspread>=6,<7"
+      - run: python mention_bot.py
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          MENTION_CHANNEL_IDS: ${{ vars.MENTION_CHANNEL_IDS || secrets.CHANNEL_ID }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
